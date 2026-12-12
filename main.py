@@ -1,397 +1,136 @@
+"""
+Police Academy Visitor Management System.
 
+A Flask web form (opened by scanning a QR code) lets visitors check in over the
+local network; a PyQt6 desktop window lets staff start/stop the server, print
+the QR code, search the records and export them to Excel. Runs fully offline.
+"""
+import socket
 import sys
 import threading
-import socket
-import io
-from datetime import datetime
 
-from PyQt6 import QtWidgets, QtGui, QtCore
-from flask import Flask, request, render_template_string, redirect, url_for, jsonify
 import qrcode
+from flask import Flask, abort, jsonify, redirect, render_template, request, url_for
 from PIL.ImageQt import ImageQt
-import sqlite3
-import pandas as pd
-import os
+from PyQt6 import QtCore, QtGui, QtWidgets
+from werkzeug.serving import make_server
 
+from database import COLUMNS, export_visitors_to_excel, init_db, insert_visitor, query_visitors
 
-DB_PATH = "academy_visitors.db"
 DEFAULT_PORT = 5000
 
 
-def init_db():
-    con = sqlite3.connect(DB_PATH)
-    cur = con.cursor()
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS visitors (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        name TEXT,
-        national_id TEXT,
-        phone TEXT,
-        reason TEXT,
-        submitted_at TEXT
-    )""")
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS staff (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        name TEXT,
-        national_id TEXT,
-        phone TEXT,
-        role TEXT,
-        permissions TEXT
-    )""")
-    con.commit()
-    con.close()
-
-def insert_visitor(name, national_id, phone, reason):
-    con = sqlite3.connect(DB_PATH)
-    cur = con.cursor()
-    now = datetime.utcnow().isoformat()
-    cur.execute("INSERT INTO visitors (name,national_id,phone,reason,submitted_at) VALUES (?,?,?,?,?)",
-                (name, national_id, phone, reason, now))
-    con.commit()
-    con.close()
-
-def query_visitors(search=None):
-    con = sqlite3.connect(DB_PATH)
-    cur = con.cursor()
-    if search:
-        like = f"%{search}%"
-        cur.execute("SELECT id,name,national_id,phone,reason,submitted_at FROM visitors WHERE name LIKE ? OR national_id LIKE ?",
-                    (like, like))
-    else:
-        cur.execute("SELECT id,name,national_id,phone,reason,submitted_at FROM visitors ORDER BY submitted_at DESC")
-    rows = cur.fetchall()
-    con.close()
-    return rows
-
-def export_visitors_to_excel(path):
-    rows = query_visitors()
-    df = pd.DataFrame(rows, columns=["id","name","national_id","phone","reason","submitted_at"])
-    df.to_excel(path, index=False)
-
-
+# ----------------------------------------------------------------------------
+# Web form (Flask)
+# ----------------------------------------------------------------------------
 app = Flask(__name__)
-
-VISIT_TEMPLATE = """
-<!doctype html>
-<html lang="ar" dir="rtl">
-<head>
-  <meta charset="utf-8">
-  <title>Visitor Check-in</title>
-  <style>
-    body {
-      font-family: Tahoma, Arial, sans-serif;
-      background: #f4f6f9;
-      display: flex;
-      justify-content: center;
-      align-items: center;
-      height: 100vh;
-      margin: 0;
-    }
-    .form-container {
-      background: #fff;
-      padding: 25px 30px;
-      border-radius: 12px;
-      box-shadow: 0 4px 15px rgba(0,0,0,0.1);
-      width: 350px;
-      text-align: center;
-    }
-    h2 {
-      margin-bottom: 20px;
-      color: #333;
-    }
-    label {
-      display: block;
-      margin-bottom: 15px;
-      text-align: right;
-    }
-    input, textarea {
-      width: 100%;
-      padding: 10px;
-      margin-top: 5px;
-      border: 1px solid #ccc;
-      border-radius: 8px;
-      font-size: 14px;
-    }
-    textarea {
-      resize: vertical;
-      min-height: 70px;
-    }
-    button {
-      background: #007bff;
-      color: white;
-      border: none;
-      padding: 12px 18px;
-      border-radius: 8px;
-      font-size: 16px;
-      cursor: pointer;
-      transition: 0.3s;
-      width: 100%;
-    }
-    button:hover {
-      background: #0056b3;
-    }
-  </style>
-  <script>
-    function validateForm() {
-      const name = document.getElementById('name').value.trim();
-      const nid = document.getElementById('nid').value.trim();
-      const phone = document.getElementById('phone').value.trim();
-
-      // التحقق من الاسم (حروف ومسافات فقط)
-      const nameRegex = /^[\u0621-\u064Aa-zA-Z ]+$/;
-      if (!nameRegex.test(name)) {
-        alert("❌ الاسم يجب أن يحتوي على حروف فقط (عربية أو إنجليزية).");
-        return false;
-      }
-
-      // التحقق من رقم البطاقة
-      if (nid.length !== 14) {
-        alert("❌ يجب إدخال رقم البطاقة المكون من 14 رقم بالضبط.");
-        return false;
-      }
-
-      // التحقق من رقم الموبايل
-      if (phone.length !== 11) {
-        alert("❌ يجب إدخال رقم التليفون المكون من 11 رقم بالضبط.");
-        return false;
-      }
-
-      return true;
-    }
-  </script>
-</head>
-<body>
-  <div class="form-container">
-    <h2>تسجيل زيارة</h2>
-    <form method="post" action="/submit" onsubmit="return validateForm()">
-      <label>الاسم:
-        <input id="name" name="name" required placeholder="اكتب اسمك هنا"
-               oninput="this.value=this.value.replace(/[^\\u0621-\\u064Aa-zA-Z ]/g,'')">
-      </label>
-      <label>رقم البطاقة/الهوية:
-        <input id="nid" name="national_id" required 
-                placeholder="قم بإدخال رقم البطاقة المكون من 14 رقم"
-                  maxlength="14"
-                  oninput="this.value=this.value.replace(/[^0-9]/g,'').slice(0,14)">
-      </label>
-      <label>التليفون:
-        <input id="phone" name="phone" required 
-               placeholder="قم بإدخال رقم التليفون المكون من 11 رقم"
-                maxlength="11"
-            oninput="this.value=this.value.replace(/[^0-9]/g,'').slice(0,11)">
-      </label>
-      <label>سبب الزيارة:
-        <textarea name="reason" placeholder="اختياري..."></textarea>
-      </label>
-      <button type="submit">إرسال</button>
-    </form>
-  </div>
-</body>
-</html>
-"""
-
-
-
-
-
-
-THANK_YOU = """
-<!doctype html>
-<html lang="ar" dir="rtl">
-<head>
-  <meta charset="utf-8">
-  <title>شكراً</title>
-  <style>
-    body {
-      font-family: Tahoma, Arial, sans-serif;
-      background: #f4f6f9;
-      display: flex;
-      justify-content: center;
-      align-items: center;
-      height: 100vh;
-      margin: 0;
-    }
-    .thank-container {
-      background: #fff;
-      padding: 30px 40px;
-      border-radius: 12px;
-      box-shadow: 0 4px 15px rgba(0,0,0,0.1);
-      text-align: center;
-      animation: fadeIn 1s ease-in-out;
-    }
-    h3 {
-      margin-top: 20px;
-      font-size: 20px;
-      color: #333;
-    }
-    /* ✅ ستايل علامة الصح */
-    .checkmark {
-      width: 100px;
-      height: 100px;
-      border-radius: 50%;
-      display: block;
-      stroke-width: 2;
-      stroke: #28a745;
-      stroke-miterlimit: 10;
-      margin: 0 auto;
-      box-shadow: inset 0px 0px 0px #28a745;
-      animation: fill .4s ease-in-out .4s forwards, scale .3s ease-in-out .9s both;
-    }
-    .checkmark__circle {
-      stroke-dasharray: 166;
-      stroke-dashoffset: 166;
-      stroke-width: 4;
-      stroke-miterlimit: 10;
-      stroke: #28a745;
-      fill: none;
-      animation: stroke 0.6s cubic-bezier(0.65, 0, 0.45, 1) forwards;
-    }
-    .checkmark__check {
-      transform-origin: 50% 50%;
-      stroke-dasharray: 48;
-      stroke-dashoffset: 48;
-      stroke: #28a745;
-      stroke-width: 4;
-      animation: stroke 0.3s cubic-bezier(0.65, 0, 0.45, 1) 0.8s forwards;
-    }
-    @keyframes stroke {
-      100% { stroke-dashoffset: 0; }
-    }
-    @keyframes scale {
-      0%, 100% { transform: none; }
-      50% { transform: scale3d(1.1, 1.1, 1); }
-    }
-    @keyframes fill {
-      100% { box-shadow: inset 0px 0px 0px 60px #fff; }
-    }
-  </style>
-</head>
-<body>
-  <div class="thank-container">
-    <svg class="checkmark" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 52 52">
-      <circle class="checkmark__circle" cx="26" cy="26" r="25" fill="none"/>
-      <path class="checkmark__check" fill="none" d="M14 27l7 7 16-16"/>
-    </svg>
-    <h3>تم تسجيل بياناتك. شكراً لزيارتك.</h3>
-  </div>
-</body>
-</html>
-"""
-
 
 
 @app.route("/")
 def index():
-    return redirect(url_for('visit'))
+    return redirect(url_for("visit"))
+
 
 @app.route("/visit")
 def visit():
-    
-    return render_template_string(VISIT_TEMPLATE)
+    return render_template("visit.html")
+
 
 @app.route("/submit", methods=["POST"])
 def submit():
-    name = request.form.get("name","").strip()
-    national_id = request.form.get("national_id","").strip()
-    phone = request.form.get("phone","").strip()
-    reason = request.form.get("reason","").strip()
+    name = request.form.get("name", "").strip()
+    national_id = request.form.get("national_id", "").strip()
+    phone = request.form.get("phone", "").strip()
+    reason = request.form.get("reason", "").strip()
 
     if not name or not national_id or not phone:
         return "Missing required fields", 400
-
-    
     if not (national_id.isdigit() and len(national_id) == 14):
         return "الرقم القومي يجب أن يكون 14 رقم", 400
     if not (phone.isdigit() and len(phone) == 11):
         return "رقم التليفون يجب أن يكون 11 رقم", 400
 
     insert_visitor(name, national_id, phone, reason)
-    return render_template_string(THANK_YOU)
+    return render_template("thank_you.html")
+
 
 @app.route("/api/visitors")
 def api_visitors():
-    rows = query_visitors()
-    data = [dict(id=r[0], name=r[1], national_id=r[2], phone=r[3], reason=r[4], submitted_at=r[5]) for r in rows]
-    return jsonify(data)
+    # Visitor data (national IDs, phones) is private: only the admin PC itself
+    # may read it. Visitors' phones on the network get 403 Forbidden.
+    if request.remote_addr not in ("127.0.0.1", "::1"):
+        abort(403)
+    return jsonify([dict(zip(COLUMNS, row)) for row in query_visitors()])
+
+
+# ----------------------------------------------------------------------------
+# Server control (a real start/stop, not just a flag)
+# ----------------------------------------------------------------------------
+class ServerThread(threading.Thread):
+    def __init__(self, host, port):
+        super().__init__(daemon=True)
+        self.server = make_server(host, port, app, threaded=True)  # raises OSError if the port is busy
+
+    def run(self):
+        self.server.serve_forever()
+
+    def shutdown(self):
+        self.server.shutdown()
+        self.server.server_close()
 
 
 def get_local_ip():
-    
+    """IP of this PC on the local network (no data is actually sent)."""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        
         s.connect(("192.168.1.100", 5000))
-        ip = s.getsockname()[0]
-    except Exception:
-        ip = "127.0.0.1"
+        return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
     finally:
         s.close()
-    return ip
 
 
-server_thread = None
-server_running = False
-
-def run_flask_in_thread(host, port):
-    
-    app.run(host=host, port=port, threaded=True)
-
-def start_server(host, port):
-    global server_thread, server_running
-    if server_running:
-        return
-    server_thread = threading.Thread(target=run_flask_in_thread, args=(host, port), daemon=True)
-    server_thread.start()
-    server_running = True
-
-def stop_server():
-    
-    global server_running
-    server_running = False
-    
-
-
+# ----------------------------------------------------------------------------
+# Admin window (PyQt6)
+# ----------------------------------------------------------------------------
 class MainWindow(QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Police Academy Visitor Manager")
         self.resize(900, 600)
+        self.server = None
+        self.current_qr_img = None
 
-        
         central_widget = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(central_widget)
         self.setCentralWidget(central_widget)
 
-        
+        # server controls
         top_row = QtWidgets.QHBoxLayout()
-        self.ip_label = QtWidgets.QLabel("Host IP:")
         self.ip_value = QtWidgets.QLineEdit(get_local_ip())
-        self.port_label = QtWidgets.QLabel("Port:")
         self.port_value = QtWidgets.QLineEdit(str(DEFAULT_PORT))
         self.start_btn = QtWidgets.QPushButton("Start Server")
         self.stop_btn = QtWidgets.QPushButton("Stop Server")
-        self.stop_btn.setEnabled(False)  
-
-        
+        self.stop_btn.setEnabled(False)
         self.start_btn.setStyleSheet("background-color: #28a745; color: white; font-weight: bold;")
         self.stop_btn.setStyleSheet("background-color: #dc3545; color: white; font-weight: bold;")
-
-        top_row.addWidget(self.ip_label)
+        top_row.addWidget(QtWidgets.QLabel("Host IP:"))
         top_row.addWidget(self.ip_value)
-        top_row.addWidget(self.port_label)
+        top_row.addWidget(QtWidgets.QLabel("Port:"))
         top_row.addWidget(self.port_value)
         top_row.addWidget(self.start_btn)
         top_row.addWidget(self.stop_btn)
         layout.addLayout(top_row)
 
-        
+        # QR code
         qr_row = QtWidgets.QHBoxLayout()
         self.qr_label = QtWidgets.QLabel()
         self.qr_label.setFixedSize(200, 200)
         qr_controls = QtWidgets.QVBoxLayout()
         self.generate_qr_btn = QtWidgets.QPushButton("Generate QR for /visit")
         self.qr_url_label = QtWidgets.QLineEdit()
+        self.qr_url_label.setReadOnly(True)
         self.save_qr_btn = QtWidgets.QPushButton("Save QR image")
         qr_controls.addWidget(self.generate_qr_btn)
         qr_controls.addWidget(self.qr_url_label)
@@ -400,10 +139,10 @@ class MainWindow(QtWidgets.QMainWindow):
         qr_row.addLayout(qr_controls)
         layout.addLayout(qr_row)
 
-        
+        # search / export
         search_row = QtWidgets.QHBoxLayout()
         self.search_input = QtWidgets.QLineEdit()
-        self.search_input.setPlaceholderText("Search by name or national id...")
+        self.search_input.setPlaceholderText("Search by name, national ID or phone...")
         self.search_btn = QtWidgets.QPushButton("Search")
         self.refresh_btn = QtWidgets.QPushButton("Refresh")
         self.export_btn = QtWidgets.QPushButton("Export Excel")
@@ -416,60 +155,78 @@ class MainWindow(QtWidgets.QMainWindow):
         self.table = QtWidgets.QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(["ID", "Name", "National ID", "Phone", "Reason", "Submitted At"])
         self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
         layout.addWidget(self.table)
 
-        
         self.start_btn.clicked.connect(self.on_start)
         self.stop_btn.clicked.connect(self.on_stop)
         self.generate_qr_btn.clicked.connect(self.on_generate_qr)
         self.save_qr_btn.clicked.connect(self.on_save_qr)
-        self.refresh_btn.clicked.connect(self.load_table)
+        self.refresh_btn.clicked.connect(lambda: self.load_table())
         self.search_btn.clicked.connect(self.on_search)
+        self.search_input.returnPressed.connect(self.on_search)
         self.export_btn.clicked.connect(self.on_export)
 
-        
-        self.current_qr_img = None
         self.load_table()
-
-        
         self.statusBar().showMessage("جاهز للعمل ✅")
 
-    def on_start(self):
+    # --- helpers -------------------------------------------------------------
+    def _host_port(self):
         host = self.ip_value.text().strip() or "0.0.0.0"
-        port = int(self.port_value.text().strip() or DEFAULT_PORT)
-        start_server(host, port)
+        try:
+            port = int(self.port_value.text().strip() or DEFAULT_PORT)
+        except ValueError:
+            QtWidgets.QMessageBox.warning(self, "Port", "Port must be a number, e.g. 5000.")
+            return None, None
+        return host, port
 
-        QtWidgets.QMessageBox.information(self, "Server", f" Server started working on http://{host}:{port} ✅")
+    # --- server --------------------------------------------------------------
+    def on_start(self):
+        host, port = self._host_port()
+        if port is None:
+            return
+        try:
+            self.server = ServerThread(host, port)
+        except OSError as e:
+            QtWidgets.QMessageBox.critical(self, "Server", f"Could not start on {host}:{port}\n{e}")
+            return
+        self.server.start()
+        QtWidgets.QMessageBox.information(self, "Server", f"Server started on http://{host}:{port} ✅")
         self.statusBar().showMessage(f"السيرفر شغال على {host}:{port}")
-
         self.start_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
+        self.ip_value.setEnabled(False)
+        self.port_value.setEnabled(False)
 
     def on_stop(self):
-        stop_server()
-
-        QtWidgets.QMessageBox.warning(self, "Server", "Server stopped⛔")
-        self.statusBar().showMessage("Server is turned off❌")
-
+        if self.server:
+            self.server.shutdown()
+            self.server = None
+        QtWidgets.QMessageBox.warning(self, "Server", "Server stopped ⛔")
+        self.statusBar().showMessage("Server is turned off ❌")
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
+        self.ip_value.setEnabled(True)
+        self.port_value.setEnabled(True)
 
+    def closeEvent(self, event):
+        if self.server:
+            self.server.shutdown()
+        super().closeEvent(event)
+
+    # --- QR code -------------------------------------------------------------
     def on_generate_qr(self):
-        custom_hostname = "academy.local"
-        port = self.port_value.text().strip() or str(DEFAULT_PORT)
-        url = f"http://{self.ip_value.text()}:{self.port_value.text()}/visit"
-
+        host, port = self._host_port()
+        if port is None:
+            return
+        if host in ("0.0.0.0", "127.0.0.1", "localhost"):
+            host = get_local_ip()   # a phone cannot reach "localhost" of this PC
+        url = f"http://{host}:{port}/visit"
         self.qr_url_label.setText(url)
 
-        img = qrcode.make(url)
-        from PIL import Image
-        if not isinstance(img, Image.Image):
-            img = img.get_image()
-
-        qim = ImageQt(img).copy()
-        pix = QtGui.QPixmap.fromImage(qim).scaled(
-            200, 200, QtCore.Qt.AspectRatioMode.KeepAspectRatio
-        )
+        img = qrcode.make(url).get_image()
+        pix = QtGui.QPixmap.fromImage(ImageQt(img).copy()).scaled(
+            200, 200, QtCore.Qt.AspectRatioMode.KeepAspectRatio)
         self.qr_label.setPixmap(pix)
         self.current_qr_img = img
 
@@ -482,6 +239,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.current_qr_img.save(path)
             QtWidgets.QMessageBox.information(self, "Saved", f"QR saved to {path}")
 
+    # --- table ---------------------------------------------------------------
     def load_table(self, search=None):
         rows = query_visitors(search)
         self.table.setRowCount(0)
@@ -489,12 +247,11 @@ class MainWindow(QtWidgets.QMainWindow):
             row_idx = self.table.rowCount()
             self.table.insertRow(row_idx)
             for c, val in enumerate(r):
-                it = QtWidgets.QTableWidgetItem(str(val) if val is not None else "")
-                self.table.setItem(row_idx, c, it)
+                self.table.setItem(row_idx, c, QtWidgets.QTableWidgetItem("" if val is None else str(val)))
+        self.statusBar().showMessage(f"{len(rows)} visitor(s)")
 
     def on_search(self):
-        term = self.search_input.text().strip()
-        self.load_table(search=term)
+        self.load_table(search=self.search_input.text().strip())
 
     def on_export(self):
         path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export Excel", "visitors.xlsx", "Excel Files (*.xlsx)")
@@ -502,25 +259,6 @@ class MainWindow(QtWidgets.QMainWindow):
             export_visitors_to_excel(path)
             QtWidgets.QMessageBox.information(self, "Export", f"Exported visitors to {path}")
 
-    def load_table(self, search=None):
-        rows = query_visitors(search)
-        self.table.setRowCount(0)
-        for r in rows:
-            row_idx = self.table.rowCount()
-            self.table.insertRow(row_idx)
-            for c, val in enumerate(r):
-                it = QtWidgets.QTableWidgetItem(str(val) if val is not None else "")
-                self.table.setItem(row_idx, c, it)
-
-    def on_search(self):
-        term = self.search_input.text().strip()
-        self.load_table(search=term)
-
-    def on_export(self):
-        path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export Excel", "visitors.xlsx", "Excel Files (*.xlsx)")
-        if path:
-            export_visitors_to_excel(path)
-            QtWidgets.QMessageBox.information(self, "Export", f"Exported visitors to {path}")
 
 def main():
     init_db()
@@ -529,6 +267,6 @@ def main():
     win.show()
     sys.exit(app_qt.exec())
 
+
 if __name__ == "__main__":
     main()
-
