@@ -1,0 +1,21 @@
+# Visitor data: personal information, NEVER commit
+academy_visitors.db
+*.db
+*.sqlite
+*.sqlite3
+*.xlsx
+*.csv
+visitor_qr.png
+
+# Python
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+env/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
